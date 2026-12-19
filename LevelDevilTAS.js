@@ -12,6 +12,8 @@ const CFG = {
     clockSkew: true,            // false = never touch QueryPerformanceCounter (fast-forward stays real-time)
     seed: 1337,                 // math.randomseed value used at every restart (makes runs repeatable)
     pauseAfterRestart: true,    // F9 / F restart the level and wait paused at frame 0; B resumes, H steps one frame
+    fixedDt: true,              // force every logic frame to use dt = 1/60 (the in-game timers accumulate dt)
+    resetTimers: true,          // set the in-game speedrun/level timers to 0 at every restart / rewind
     probe: false,               // true = print which wait APIs the main thread calls during fast-forward (diagnostics)
     stepRepeatDelay: 20,        // engine frames before H starts repeating
     stepRepeatEvery: 3,
@@ -108,8 +110,48 @@ function popLua() {
         if (luaSetTop) luaSetTop(L, -2);
     } catch (e) { /* best effort */ }
 }
+// The speedrun/timer GUI scripts keep their state in tables found in the Lua registry (fields elapsed/running/_last_ms),
+// the same tables the LiveSplit autosplitter reads. RESET_LEVEL does not touch them, so we zero them ourselves.
+const RESET_TIMERS_LUA = "\npcall(function()\n" +
+    "  for _, v in pairs(debug.getregistry()) do\n" +
+    "    if type(v) == 'table' and rawget(v, 'elapsed') ~= nil and rawget(v, 'running') ~= nil and rawget(v, '_last_ms') ~= nil then\n" +
+    "      v.elapsed = 0; v._last_ms = -1\n" +
+    "    end\n" +
+    "  end\n" +
+    "end)";
 function doRestart() {
-    runLua('math.randomseed(' + (S.seed | 0) + ")\nrequire('_modules.levelmanager').RESET_LEVEL()");
+    runLua('math.randomseed(' + (S.seed | 0) + ")\nrequire('_modules.levelmanager').RESET_LEVEL()" + (CFG.resetTimers ? RESET_TIMERS_LUA : ''));
+}
+
+// Engine UpdateContext (params->m_UpdateContext): the dt float is not at offset 0 (offset 0 reads 1.0 = time scale),
+// so find the first float in the first 32 bytes that looks like a frame time, then force it to 1/60 every logic frame.
+const DT = { reads: 0, fixed: 0, warned: false, idx: -1 };
+function fixDt(params) {
+    try {
+        const uc = params.add(8).readPointer();
+        if (uc.isNull()) return;
+        if (DT.idx < 0) {
+            const fl = [];
+            for (let i = 0; i < 8; i++) fl.push(uc.add(i * 4).readFloat());
+            if (DT.reads++ < 3) log('UpdateContext floats = ' + JSON.stringify(fl.map(function (x) { return +x.toFixed(5); })));
+            let found = -1;
+            for (let i = 0; i < 8; i++) if (fl[i] > 0.004 && fl[i] < 0.2) { found = i; break; }
+            if (found < 0) {
+                if (!DT.warned) { DT.warned = true; log('no dt-like float in UpdateContext yet (will keep trying)'); }
+                return;
+            }
+            DT.idx = found;
+            log('dt found at UpdateContext+' + (found * 4) + ' = ' + fl[found]);
+        }
+        const q = uc.add(DT.idx * 4), dt = q.readFloat();
+        if (!(dt > 0.004 && dt < 0.2)) return;
+        if (Math.abs(dt - 1 / 60) > 1e-6) {
+            q.writeFloat(1 / 60);
+            if (DT.fixed++ < 3) log('dt ' + dt + ' -> ' + (1 / 60));
+        }
+    } catch (e) {
+        if (!DT.warned) { DT.warned = true; log('fixDt failed: ' + e); }
+    }
 }
 
 /* ---------------- OS helpers (hotkeys, title, vsync) ---------------- */
@@ -355,6 +397,7 @@ Interceptor.replace(A.proxyUpdate, new NativeCallback(function (params, result) 
     if (!DBG.proxy) log('first CompCollectionProxyUpdate call');
     DBG.proxy++;
     if (S.on && !D.run) return 0;
+    if (S.on && D.run && CFG.fixedDt) fixDt(params);
     const r = proxyOrig(params, result);
     if (S.on && D.run) onExecuted();
     return r;
