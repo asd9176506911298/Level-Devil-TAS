@@ -9,8 +9,10 @@
 'use strict';
 
 const CFG = {
+    clockSkew: true,            // false = never touch QueryPerformanceCounter (fast-forward stays real-time)
     seed: 1337,                 // math.randomseed value used at every restart (makes runs repeatable)
-    pauseAfterRestart: false,
+    pauseAfterRestart: true,    // F9 / F restart the level and wait paused at frame 0; B resumes, H steps one frame
+    probe: false,               // true = print which wait APIs the main thread calls during fast-forward (diagnostics)
     stepRepeatDelay: 20,        // engine frames before H starts repeating
     stepRepeatEvery: 3,
     debug: true,                // prints a status line every ~2s while true
@@ -132,7 +134,11 @@ function gameFocused() {
     hwnd = h;
     return true;
 }
-function setSwap(v) { try { if (glfwSwap) glfwSwap(v); } catch (e) { /* ignore */ } }
+let ourSwap = false;
+function setSwap(v) {
+    try { if (glfwSwap) { ourSwap = true; glfwSwap(v); ourSwap = false; } }
+    catch (e) { ourSwap = false; log('glfwSwapInterval(' + v + ') failed: ' + e); }
+}
 
 const prevDown = {};
 let stepHeld = 0;
@@ -155,21 +161,25 @@ function startRecording() {
     S.mode = 'rec'; S.log = []; S.playIdx = 0; S.playStopAt = -1; S.ff = false;
     S.restartPending = true; S.paused = CFG.pauseAfterRestart; S.stepReq = 0; S.seed = CFG.seed;
 }
+let ffT0 = 0;
+let probeReport = function () {};   // replaced below once the probes are installed
 function startPlayback(instant) {
     S.mode = 'play'; S.playIdx = 0; S.playStopAt = instant ? S.log.length : -1;
     S.ff = !!instant; S.restartPending = true; S.paused = false; S.stepReq = 0;
-    if (instant) setSwap(0);
+    if (instant) { ffT0 = Date.now(); setSwap(0); }
 }
 function rewind(n) {
     const t = Math.max(0, S.frame - n);
     S.mode = 'play'; S.playIdx = 0; S.playStopAt = t; S.ff = true;
     S.restartPending = true; S.paused = false; S.stepReq = 0;
-    setSwap(0);
-    log('rewind to frame ' + t);
+    ffT0 = Date.now(); setSwap(0);
+    log('rewind to frame ' + t + ' (of ' + S.log.length + ')');
 }
 function finishPlay() {
-    if (S.log.length > S.playIdx) S.log.length = S.playIdx;
-    S.mode = 'rec'; S.paused = true; S.ff = false; S.playStopAt = -1; S.frame = S.log.length;
+    // the recorded "future" is kept; it is only overwritten once a new frame is recorded
+    if (S.ff && ffT0) { log('fast-forward: ' + S.playIdx + ' frames in ' + (Date.now() - ffT0) + ' ms'); probeReport(); }
+    ffT0 = 0;
+    S.mode = 'rec'; S.paused = true; S.ff = false; S.playStopAt = -1; S.frame = S.playIdx;
     setSwap(1);
 }
 function playEnded() {
@@ -181,7 +191,10 @@ function toggle() {
     else { S.ff = false; setSwap(1); setTitle(CFG.baseTitle); lastTitle = null; log('TAS OFF'); }
 }
 
+let mainTid = -1;
 function frameBegin(inner) {
+    mainTid = Process.getCurrentThreadId();
+    if (S.ff) skewClock();
     D = { run: true, packet: null, restart: false, count: false, executed: false };
     frameNo++;
     S.live = null;
@@ -218,6 +231,7 @@ function onExecuted() {
         if (playEnded()) finishPlay();
     } else {
         const pk = S.live || S.held || ZERO;
+        S.log.length = S.frame;            // drop any rewound-over future
         S.log.push(toHex(pk)); S.held = pk; S.frame = S.log.length;
     }
 }
@@ -240,9 +254,12 @@ function handleKeys(k) {
 
 /* ---------------- save / load ---------------- */
 function exportText() {
-    const lines = ['LDTAS 1', 'seed ' + S.seed, 'frames ' + S.log.length];
+    // While recording, a rewind discards the "future": only the frames up to the current position are saved.
+    // While replaying a file (L), the whole log is saved.
+    const n = (S.mode === 'rec') ? Math.min(S.frame, S.log.length) : S.log.length;
+    const lines = ['LDTAS 1', 'seed ' + S.seed, 'frames ' + n];
     let prev = ZERO_HEX;
-    for (let i = 0; i < S.log.length; i++) if (S.log[i] !== prev) { lines.push(i + ' ' + S.log[i]); prev = S.log[i]; }
+    for (let i = 0; i < n; i++) if (S.log[i] !== prev) { lines.push(i + ' ' + S.log[i]); prev = S.log[i]; }
     return lines.join('\n') + '\n';
 }
 function importText(text) {
@@ -270,7 +287,7 @@ function saveTas() {
         const t = exportText();
         File.writeAllText(GAME_DIR + '\\LDTAS_last.tas', t);
         File.writeAllText(GAME_DIR + '\\LDTAS_' + stamp() + '.tas', t);
-        log('saved ' + S.log.length + ' frames -> LDTAS_last.tas');
+        log('saved ' + t.split('\n')[2].split(' ')[1] + ' frames -> LDTAS_last.tas');
     } catch (e) { log('save failed: ' + e); }
 }
 function loadTas() {
@@ -342,6 +359,89 @@ Interceptor.replace(A.proxyUpdate, new NativeCallback(function (params, result) 
     if (S.on && D.run) onExecuted();
     return r;
 }, 'int', ['pointer', 'pointer']));
+
+// Does the engine itself re-set the swap interval? (ignore our own calls)
+Interceptor.attach(A.swap, { onEnter: function (args) {
+    if (ourSwap) return;
+    if (!DBG.swapSeen || DBG.swapSeen < 5) { DBG.swapSeen = (DBG.swapSeen || 0) + 1; log('engine called glfwSwapInterval(' + args[0].toInt32() + ')'); }
+} });
+
+// While fast-forwarding, skip main-thread sleeps (the engine's own frame limiter, if it sleeps).
+['Sleep', 'SleepEx'].forEach(function (n) {
+    try {
+        const a = Process.getModuleByName('kernel32.dll').getExportByName(n);
+        Interceptor.attach(a, { onEnter: function (args) {
+            if (S.ff && this.threadId === mainTid) args[0] = ptr(0);
+        } });
+    } catch (e) { log('Sleep hook ' + n + ' failed: ' + e); }
+});
+
+// The engine's frame limiter spins on QueryPerformanceCounter until 1/60 s has passed. While fast-forwarding
+// we advance the clock it sees by one frame time per fast-forward frame, so the spin ends immediately.
+// The skew is applied to every thread, always (never removed), so time stays monotonic and consistent.
+var clockSkew = 0, skewStep = 0, skewMem = null;
+try {
+    if (CFG.clockSkew === false) throw new Error('disabled in CFG');
+    const k32 = Process.getModuleByName('kernel32.dll');
+    const qpc = k32.getExportByName('QueryPerformanceCounter');
+    const freqBuf = Memory.alloc(8);
+    new NativeFunction(k32.getExportByName('QueryPerformanceFrequency'), 'int', ['pointer'])(freqBuf);
+    skewStep = Math.round(Number(freqBuf.readS64()) / 60);
+    skewMem = true;
+    // Plain JS attach (the same kind of hook the probe used safely). Does nothing until the first fast-forward.
+    Interceptor.attach(qpc, {
+        onEnter: function (args) { if (clockSkew !== 0) this.p = args[0]; },
+        onLeave: function (ret) {
+            const p = this.p;
+            if (!p || p.isNull() || ret.toInt32() === 0) return;
+            const v = p.add(4).readS32() * 4294967296 + p.readU32() + clockSkew;
+            p.writeU32(v % 4294967296);
+            p.add(4).writeS32(Math.floor(v / 4294967296));
+        }
+    });
+    log('clock skew hook installed (freq/60 = ' + skewStep + ')');
+} catch (e) { log('clock skew hook FAILED: ' + e); skewMem = null; }
+function skewClock() {
+    if (!skewMem) return;
+    clockSkew += skewStep;
+}
+
+// Probe: which timing/wait APIs does the main thread call while fast-forwarding? (diagnostic only)
+const P = { n: {}, bt: {}, arg: {} };
+function probe(modName, fn, wantBt) {
+    try {
+        const m = Process.findModuleByName(modName);
+        if (!m) return;
+        const a = m.findExportByName(fn);
+        if (!a) return;
+        Interceptor.attach(a, { onEnter: function (args) {
+            if (!S.ff || this.threadId !== mainTid) return;
+            P.n[fn] = (P.n[fn] || 0) + 1;
+            if (fn === 'Sleep' || fn === 'SleepEx' || fn.indexOf('Wait') >= 0) P.arg[fn] = (P.arg[fn] || 0) + (fn === 'WaitForSingleObject' ? args[1].toUInt32() : args[0].toUInt32());
+            if (wantBt && !P.bt[fn]) {
+                try {
+                    P.bt[fn] = Thread.backtrace(this.context, Backtracer.ACCURATE).slice(0, 6)
+                        .map(function (x) { return '+0x' + x.sub(mod.base).toString(16); }).join(' ');
+                } catch (e) { P.bt[fn] = 'bt failed'; }
+            }
+        } });
+    } catch (e) { /* module/function not present */ }
+}
+[['kernel32.dll', 'Sleep', 1], ['kernel32.dll', 'SleepEx', 1], ['kernel32.dll', 'WaitForSingleObject', 1],
+ ['kernel32.dll', 'WaitForSingleObjectEx', 1], ['kernel32.dll', 'WaitForMultipleObjects', 1],
+ ['kernel32.dll', 'WaitForMultipleObjectsEx', 1], ['kernel32.dll', 'SwitchToThread', 1],
+ ['ntdll.dll', 'NtDelayExecution', 1],
+ ['user32.dll', 'MsgWaitForMultipleObjectsEx', 1], ['gdi32.dll', 'SwapBuffers', 1],
+ ['dwmapi.dll', 'DwmFlush', 1], ['winmm.dll', 'timeBeginPeriod', 1]
+].forEach(function (x) { if (CFG.probe) probe(x[0], x[1], x[2]); });
+probeReport = function () {
+    if (!CFG.probe) return;
+    const parts = [];
+    for (const k in P.n) parts.push(k + '=' + P.n[k] + (P.arg[k] !== undefined ? '(arg sum ' + P.arg[k] + ')' : ''));
+    log('main-thread calls during fast-forward: ' + (parts.join(' ') || '(none)'));
+    for (const k in P.bt) log('  first ' + k + ' from ' + P.bt[k]);
+    P.n = {}; P.bt = {}; P.arg = {};
+};
 
 log('installed. F9 = TAS on/off (F restart, B pause, H step, G hold-run, Y/U rewind, O save, L replay, I instant)');
 })();
