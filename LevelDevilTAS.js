@@ -1,0 +1,347 @@
+// Level Devil (Steam / Defold) TAS tool - Frida script
+// Load together with enable_debug.js through combine_scripts.ps1 (separate files, one process).
+//
+// F9 toggles TAS mode. Keys (focus on the game window):
+//   F restart level + new recording   B pause/unpause   H frame step (hold to repeat)
+//   G run while held                  Y rewind 1        U rewind 20
+//   O save to LDTAS_last.tas          L replay last     I instant replay (fast-forward, then pause)
+(function () {
+'use strict';
+
+const CFG = {
+    seed: 1337,                 // math.randomseed value used at every restart (makes runs repeatable)
+    pauseAfterRestart: false,
+    stepRepeatDelay: 20,        // engine frames before H starts repeating
+    stepRepeatEvery: 3,
+    debug: true,                // prints a status line every ~2s while true
+    showTitle: true,
+    baseTitle: 'Level Devil',
+    vk: { toggle: 0x78, pause: 0x42, step: 0x48, hold: 0x47, back1: 0x59, back20: 0x55,
+          restart: 0x46, save: 0x4F, load: 0x4C, loadInstant: 0x49 }
+};
+
+// Signatures come from ida_recon.py output (Level Devil 1.5.0). rva is only a fast path.
+const SIGS = {
+    hidUpdate:   { rva: 0x19FCD0, sig: '40 53 57 48 81 EC 08 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 ?? ?? ?? ?? 48 8B D9 48 89 B4 24 ?? ?? ?? ??' },
+    getKbPacket: { rva: 0x182B00, sig: '48 85 D2 74 ?? 48 85 C9 74 ?? 83 79 28 00 7D ?? 0F 10 01 B0 01 0F 11 02 0F 10 49 10 0F 11 4A 10' },
+    proxyUpdate: { rva: 0x1AEEA0, sig: '4C 8B DC 55 41 54 41 55 41 56 41 57 48 81 EC 80 00 00 00 4C 8B 71 10 45 33 E4 49 BD A3 8B 2E BA E8 A2 8B 2E' },
+    loadBuffer:  { rva: 0x220C50, skip: 24, sig: '4C 8B DC 49 89 5B 08 57 48 81 EC F0 00 00 00 4D 85 C9 48 89 54 24 20 48 8D 05 ?? ?? ?? ?? 4C 89 44 24 28 49 89 43 98 4C 8D 44 24 30 48 8D 44 24 20 49 89 4B 90 49 89 43 A0 48 8B F9 48 8D 05 ?? ?? ?? ?? 49 0F 45 C1 4C 8D 0D ?? ?? ?? ?? 49 89 43 B8 33 D2 33 C0 49 89 43 C0 49 89 43 88 49 89 43 80' },
+    loadString:  { rva: 0x220D00, sig: '48 89 5C 24 08 57 48 81 EC F0 00 00 00 48 8B F9 48 89 54 24 20 48 8B CA 48 8B DA E8 ?? ?? ?? ??' },
+    pcall:       { rva: 0x10B3F0, sig: '48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 59 10 41 8B F0 4C 63 DA 4C 8B D1 0F B6 BB ?? ?? ?? ??' },
+    swap:        { rva: 0x25E100, sig: '40 53 48 83 EC 20 83 3D ?? ?? ?? ?? 00 8B D9 75 ?? 33 D2 B9 01 00 01 00 48 83 C4 20 5B E9 ?? ?? ?? ??' }
+};
+
+function log(m) { console.log('[TAS] ' + m); }
+
+const HEXT = [];
+for (let i = 0; i < 256; i++) HEXT.push((i < 16 ? '0' : '') + i.toString(16));
+function toHex(buf) {
+    const u = new Uint8Array(buf);
+    let s = '';
+    for (let i = 0; i < u.length; i++) s += HEXT[u[i]];
+    return s;
+}
+function fromHex(h) {
+    const u = new Uint8Array(h.length / 2);
+    for (let i = 0; i < u.length; i++) u[i] = parseInt(h.substr(i * 2, 2), 16);
+    return u.buffer;
+}
+const ZERO = new ArrayBuffer(32);
+const ZERO_HEX = toHex(ZERO);
+
+const S = {
+    on: false, paused: false, mode: 'rec',        // mode: 'rec' | 'play'
+    frame: 0, log: [], playIdx: 0, playStopAt: -1,
+    ff: false, restartPending: false, stepReq: 0,
+    held: null, live: null, seed: CFG.seed
+};
+let D = { run: true, packet: null, restart: false, count: false, executed: false };
+let frameNo = 0;
+const DBG = { step: 0, kb: 0, proxy: 0, focus: false, vkRaw: 0, user32: false };
+
+/* ---------------- locating functions ---------------- */
+const mod = Process.getModuleByName('Level Devil.exe');
+const GAME_DIR = mod.path.substring(0, mod.path.lastIndexOf('\\'));
+const execRanges = mod.enumerateRanges('r-x');
+
+// spec.skip: ignore the first N bytes of the signature. Needed for functions another Frida script
+// (enable_debug.js) has already hooked, because Interceptor overwrites the first bytes in memory.
+function findFunc(name, spec) {
+    const skip = spec.skip || 0;
+    const sig = spec.sig.trim().split(/\s+/).slice(skip).join(' ');
+    const len = sig.split(' ').length;
+    try {
+        const at = mod.base.add(spec.rva + skip);
+        const m = Memory.scanSync(at, len, sig);
+        if (m.length === 1 && m[0].address.equals(at)) return mod.base.add(spec.rva);
+    } catch (e) { /* fall through to full scan */ }
+    const found = [];
+    for (const r of execRanges) {
+        try { for (const m of Memory.scanSync(r.base, r.size, sig)) found.push(m.address); } catch (e) { /* skip */ }
+    }
+    if (found.length !== 1) throw new Error(name + ': signature matched ' + found.length + ' place(s) - game updated?');
+    return found[0].sub(skip);
+}
+
+/* ---------------- Lua bridge ---------------- */
+let L = null, luaLoadString = null, luaPcall = null, luaSetTop = null;
+
+function runLua(src) {
+    if (!L) { log('no lua_State captured yet'); return false; }
+    const wrapped = 'local ok, err = pcall(function()\n' + src + '\nend)\n' +
+                    "if not ok then print('[TAS] lua error: ' .. tostring(err)) end";
+    const s = Memory.allocUtf8String(wrapped);
+    const r = luaLoadString(L, s);
+    if (r !== 0) { log('luaL_loadstring failed: ' + r); popLua(); return false; }
+    const p = luaPcall(L, 0, 0, 0);
+    if (p !== 0) { log('lua_pcall failed: ' + p); popLua(); return false; }
+    return true;
+}
+function popLua() {
+    try {
+        if (!luaSetTop) {
+            const a = DebugSymbol.findFunctionsMatching('dm_lua_settop');
+            if (a.length === 1) luaSetTop = new NativeFunction(a[0], 'void', ['pointer', 'int']);
+        }
+        if (luaSetTop) luaSetTop(L, -2);
+    } catch (e) { /* best effort */ }
+}
+function doRestart() {
+    runLua('math.randomseed(' + (S.seed | 0) + ")\nrequire('_modules.levelmanager').RESET_LEVEL()");
+}
+
+/* ---------------- OS helpers (hotkeys, title, vsync) ---------------- */
+let U = null, glfwSwap = null, hwnd = null, lastTitle = null;
+function user32() {
+    if (U) return U;
+    const m = Process.findModuleByName('user32.dll');
+    if (!m) return null;
+    const f = function (n, r, a) { return new NativeFunction(m.getExportByName(n), r, a); };
+    U = { key: f('GetAsyncKeyState', 'int', ['int']), fg: f('GetForegroundWindow', 'pointer', []),
+          tid: f('GetWindowThreadProcessId', 'uint', ['pointer', 'pointer']),
+          title: f('SetWindowTextW', 'int', ['pointer', 'pointer']), pidBuf: Memory.alloc(4) };
+    return U;
+}
+function gameFocused() {
+    const u = user32();
+    if (!u) return false;
+    const h = u.fg();
+    if (h.isNull()) return false;
+    u.tid(h, u.pidBuf);
+    if (u.pidBuf.readU32() !== Process.id) return false;
+    hwnd = h;
+    return true;
+}
+function setSwap(v) { try { if (glfwSwap) glfwSwap(v); } catch (e) { /* ignore */ } }
+
+const prevDown = {};
+let stepHeld = 0;
+function sample() {
+    const out = {};
+    const focused = gameFocused();
+    DBG.focus = focused; DBG.user32 = !!U;
+    if (U) DBG.vkRaw = U.key(CFG.vk.toggle);
+    for (const k in CFG.vk) {
+        const d = focused && (user32().key(CFG.vk[k]) & 0x8000) !== 0;
+        out[k] = { down: d, pressed: d && !prevDown[k] };
+        if (CFG.debug && out[k].pressed) log('key pressed: ' + k);
+        prevDown[k] = d;
+    }
+    return out;
+}
+
+/* ---------------- state machine ---------------- */
+function startRecording() {
+    S.mode = 'rec'; S.log = []; S.playIdx = 0; S.playStopAt = -1; S.ff = false;
+    S.restartPending = true; S.paused = CFG.pauseAfterRestart; S.stepReq = 0; S.seed = CFG.seed;
+}
+function startPlayback(instant) {
+    S.mode = 'play'; S.playIdx = 0; S.playStopAt = instant ? S.log.length : -1;
+    S.ff = !!instant; S.restartPending = true; S.paused = false; S.stepReq = 0;
+    if (instant) setSwap(0);
+}
+function rewind(n) {
+    const t = Math.max(0, S.frame - n);
+    S.mode = 'play'; S.playIdx = 0; S.playStopAt = t; S.ff = true;
+    S.restartPending = true; S.paused = false; S.stepReq = 0;
+    setSwap(0);
+    log('rewind to frame ' + t);
+}
+function finishPlay() {
+    if (S.log.length > S.playIdx) S.log.length = S.playIdx;
+    S.mode = 'rec'; S.paused = true; S.ff = false; S.playStopAt = -1; S.frame = S.log.length;
+    setSwap(1);
+}
+function playEnded() {
+    return S.mode === 'play' && (S.playIdx >= S.log.length || (S.playStopAt >= 0 && S.playIdx >= S.playStopAt));
+}
+function toggle() {
+    S.on = !S.on;
+    if (S.on) { startRecording(); log('TAS ON (recording from the restart)'); }
+    else { S.ff = false; setSwap(1); setTitle(CFG.baseTitle); lastTitle = null; log('TAS OFF'); }
+}
+
+function frameBegin(inner) {
+    D = { run: true, packet: null, restart: false, count: false, executed: false };
+    frameNo++;
+    S.live = null;
+    const k = inner ? null : sample();
+    if (CFG.debug && !inner && (frameNo % 120) === 0)
+        log('alive: step=' + DBG.step + ' kbPacket=' + DBG.kb + ' proxyUpdate=' + DBG.proxy + ' user32=' + DBG.user32 + ' focused=' + DBG.focus + ' F9raw=0x' + (DBG.vkRaw & 0xffff).toString(16) + ' on=' + S.on);
+    if (k && k.toggle.pressed) toggle();
+    if (!S.on) return;
+    if (k) handleKeys(k);
+
+    if (S.restartPending) {
+        S.restartPending = false;
+        doRestart();
+        D.restart = true; D.packet = ZERO;
+        S.frame = 0; S.playIdx = 0; S.held = ZERO;
+        return;
+    }
+    if (playEnded()) finishPlay();
+
+    const holding = !!(k && k.hold.down);
+    const paused = S.paused && !holding;
+    if (paused && S.stepReq <= 0) { D.run = false; D.packet = S.held || ZERO; return; }
+    if (paused) S.stepReq--;
+    D.count = true;
+    D.packet = (S.mode === 'play') ? fromHex(S.log[S.playIdx]) : null;
+}
+
+function onExecuted() {
+    if (D.executed) return;
+    D.executed = true;
+    if (D.restart || !D.count) return;
+    if (S.mode === 'play') {
+        S.held = D.packet; S.playIdx++; S.frame = S.playIdx;
+        if (playEnded()) finishPlay();
+    } else {
+        const pk = S.live || S.held || ZERO;
+        S.log.push(toHex(pk)); S.held = pk; S.frame = S.log.length;
+    }
+}
+
+function handleKeys(k) {
+    if (S.ff) { if (k.pause.pressed) { S.playStopAt = S.playIdx; finishPlay(); log('fast-forward cancelled'); } return; }
+    if (k.restart.pressed) { startRecording(); return; }
+    if (k.pause.pressed) { S.paused = !S.paused; S.stepReq = 0; }
+    if (k.step.down) {
+        stepHeld++;
+        const fire = k.step.pressed || (stepHeld > CFG.stepRepeatDelay && (stepHeld % CFG.stepRepeatEvery) === 0);
+        if (fire) { if (!S.paused) S.paused = true; else S.stepReq = 1; }
+    } else stepHeld = 0;
+    if (k.back1.pressed) rewind(1);
+    else if (k.back20.pressed) rewind(20);
+    if (k.save.pressed) saveTas();
+    if (k.load.pressed && loadTas()) startPlayback(false);
+    if (k.loadInstant.pressed && loadTas()) startPlayback(true);
+}
+
+/* ---------------- save / load ---------------- */
+function exportText() {
+    const lines = ['LDTAS 1', 'seed ' + S.seed, 'frames ' + S.log.length];
+    let prev = ZERO_HEX;
+    for (let i = 0; i < S.log.length; i++) if (S.log[i] !== prev) { lines.push(i + ' ' + S.log[i]); prev = S.log[i]; }
+    return lines.join('\n') + '\n';
+}
+function importText(text) {
+    const lines = text.split(/\r?\n/).filter(function (l) { return l.length; });
+    if (lines[0] !== 'LDTAS 1') throw new Error('not an LDTAS 1 file');
+    const seed = parseInt(lines[1].split(' ')[1], 10);
+    const n = parseInt(lines[2].split(' ')[1], 10);
+    const log = new Array(n);
+    let cur = ZERO_HEX, next = 3;
+    for (let i = 0; i < n; i++) {
+        if (next < lines.length) {
+            const p = lines[next].split(' ');
+            if (parseInt(p[0], 10) === i) { cur = p[1]; next++; }
+        }
+        log[i] = cur;
+    }
+    return { seed: seed, log: log };
+}
+function stamp() {
+    const d = new Date(), p = function (x) { return (x < 10 ? '0' : '') + x; };
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+function saveTas() {
+    try {
+        const t = exportText();
+        File.writeAllText(GAME_DIR + '\\LDTAS_last.tas', t);
+        File.writeAllText(GAME_DIR + '\\LDTAS_' + stamp() + '.tas', t);
+        log('saved ' + S.log.length + ' frames -> LDTAS_last.tas');
+    } catch (e) { log('save failed: ' + e); }
+}
+function loadTas() {
+    try {
+        const r = importText(File.readAllText(GAME_DIR + '\\LDTAS_last.tas'));
+        S.log = r.log; S.seed = r.seed;
+        log('loaded ' + r.log.length + ' frames (seed ' + r.seed + ')');
+        return true;
+    } catch (e) { log('load failed: ' + e); return false; }
+}
+
+/* ---------------- window title ---------------- */
+function setTitle(text) {
+    const u = user32();
+    if (!u || !hwnd) return;
+    try { u.title(hwnd, Memory.allocUtf16String(text)); } catch (e) { /* ignore */ }
+}
+function updateTitle() {
+    if (!CFG.showTitle || !S.on || (frameNo % 4) !== 0) return;
+    const t = CFG.baseTitle + ' [TAS ' + (S.mode === 'play' ? 'PLAY' : 'REC') + (S.paused ? ' PAUSED' : '') +
+              (S.ff ? ' FF' : '') + '] frame ' + S.frame + '/' + S.log.length;
+    if (t !== lastTitle) { lastTitle = t; setTitle(t); }
+}
+
+/* ---------------- install hooks ---------------- */
+// Lua errors on Win64 are SEH exceptions the engine handles itself. Frida's default ('steal') would
+// swallow them inside a NativeFunction call and report "system error", breaking the game.
+const PROPAGATE = { exceptions: 'propagate' };
+const A = {};
+for (const name in SIGS) A[name] = findFunc(name, SIGS[name]);   // throws before hooking anything if one is missing
+
+luaLoadString = new NativeFunction(A.loadString, 'int', ['pointer', 'pointer'], PROPAGATE);
+luaPcall = new NativeFunction(A.pcall, 'int', ['pointer', 'int', 'int', 'int'], PROPAGATE);
+glfwSwap = new NativeFunction(A.swap, 'void', ['int'], PROPAGATE);
+const proxyOrig = new NativeFunction(A.proxyUpdate, 'int', ['pointer', 'pointer'], PROPAGATE);
+
+Interceptor.attach(A.loadBuffer, { onEnter: function (args) { if (!L) { L = args[0]; log('captured lua_State'); } } });
+// fallback if the script was attached after the game had already loaded its scripts
+Interceptor.attach(A.pcall, { onEnter: function (args) { if (!L) { L = args[0]; log('captured lua_State (pcall)'); } } });
+
+// dmHID::Update runs exactly once per engine frame, before input is read -> our frame boundary.
+Interceptor.attach(A.hidUpdate, {
+    onEnter: function () {
+        if (!DBG.step) log('first dmHID::Update call (frame hook works)');
+        DBG.step++;
+        frameBegin(false);
+        updateTitle();
+    }
+});
+
+// Real keyboard state is recorded here; during replay/pause the packet is overwritten (32 bytes).
+Interceptor.attach(A.getKbPacket, {
+    onEnter: function (args) { this.out = args[1]; },
+    onLeave: function (ret) {
+        if ((ret.toInt32() & 0xff) === 0 || this.out.isNull()) return;
+        if (!DBG.kb) log('first GetKeyboardPacket call');
+        DBG.kb++;
+        S.live = this.out.readByteArray(32);
+        if (S.on && D.packet) this.out.writeByteArray(D.packet);
+    }
+});
+
+// Pausing = skipping the collection-proxy update, which freezes the whole level world.
+Interceptor.replace(A.proxyUpdate, new NativeCallback(function (params, result) {
+    if (!DBG.proxy) log('first CompCollectionProxyUpdate call');
+    DBG.proxy++;
+    if (S.on && !D.run) return 0;
+    const r = proxyOrig(params, result);
+    if (S.on && D.run) onExecuted();
+    return r;
+}, 'int', ['pointer', 'pointer']));
+
+log('installed. F9 = TAS on/off (F restart, B pause, H step, G hold-run, Y/U rewind, O save, L replay, I instant)');
+})();
