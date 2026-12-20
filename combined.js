@@ -274,6 +274,8 @@ const CFG = {
     pauseAfterRestart: true,    // F9 / F restart the level and wait paused at frame 0; B resumes, H steps one frame
     fixedDt: true,              // force every logic frame to use dt = 1/60 (the in-game timers accumulate dt)
     resetTimers: true,          // set the in-game speedrun/level timers to 0 at every restart / rewind
+    skipRender: true,           // fast-forward (rewind / instant replay) does not draw or present frames: much faster
+    profile: true,              // after a rewind/fast-forward, print where the time went (logic vs. the rest)
     probe: false,               // true = print which wait APIs the main thread calls during fast-forward (diagnostics)
     stepRepeatDelay: 20,        // engine frames before H starts repeating
     stepRepeatEvery: 3,
@@ -464,6 +466,22 @@ function startRecording() {
     S.restartPending = true; S.paused = CFG.pauseAfterRestart; S.stepReq = 0; S.seed = CFG.seed;
 }
 let ffT0 = 0;
+const PROF = { proxyMs: 0, sym: false };
+function profileReport(frames, totalMs) {
+    if (!CFG.profile) return;
+    log('profile: ' + frames + ' frames, total ' + totalMs + ' ms (' + (totalMs / Math.max(1, frames)).toFixed(2) + ' ms/frame); ' +
+        'level logic (CompCollectionProxyUpdate) ' + PROF.proxyMs + ' ms = ' + (PROF.proxyMs / Math.max(1, frames)).toFixed(2) +
+        ' ms/frame; everything else ' + (totalMs - PROF.proxyMs) + ' ms');
+    PROF.proxyMs = 0;
+    if (PROF.sym) return;
+    PROF.sym = true;
+    try {   // are PDB symbols usable in-process? which render/flip functions exist?
+        ['*dmGameObject*Render*', '*dmEngine*StepFrame*', '*dmSound*Update*', '*dmGui*Render*'].forEach(function (pat) {
+            const a = DebugSymbol.findFunctionsMatching(pat).slice(0, 6);
+            log('symbols ' + pat + ': ' + (a.length ? a.map(function (x) { return DebugSymbol.fromAddress(x).name + ' +0x' + x.sub(mod.base).toString(16); }).join(' | ') : '(none)'));
+        });
+    } catch (e) { log('symbol lookup failed: ' + e); }
+}
 let probeReport = function () {};   // replaced below once the probes are installed
 function startPlayback(instant) {
     S.mode = 'play'; S.playIdx = 0; S.playStopAt = instant ? S.log.length : -1;
@@ -479,7 +497,7 @@ function rewind(n) {
 }
 function finishPlay() {
     // the recorded "future" is kept; it is only overwritten once a new frame is recorded
-    if (S.ff && ffT0) { log('fast-forward: ' + S.playIdx + ' frames in ' + (Date.now() - ffT0) + ' ms'); probeReport(); }
+    if (S.ff && ffT0) { const ms = Date.now() - ffT0; log('fast-forward: ' + S.playIdx + ' frames in ' + ms + ' ms'); profileReport(S.playIdx, ms); probeReport(); }
     ffT0 = 0;
     S.mode = 'rec'; S.paused = true; S.ff = false; S.playStopAt = -1; S.frame = S.playIdx;
     setSwap(1);
@@ -658,7 +676,9 @@ Interceptor.replace(A.proxyUpdate, new NativeCallback(function (params, result) 
     DBG.proxy++;
     if (S.on && !D.run) return 0;
     if (S.on && D.run && CFG.fixedDt) fixDt(params);
+    const t0 = S.ff ? Date.now() : 0;
     const r = proxyOrig(params, result);
+    if (t0) PROF.proxyMs += Date.now() - t0;
     if (S.on && D.run) onExecuted();
     return r;
 }, 'int', ['pointer', 'pointer']));
@@ -668,6 +688,32 @@ Interceptor.attach(A.swap, { onEnter: function (args) {
     if (ourSwap) return;
     if (!DBG.swapSeen || DBG.swapSeen < 5) { DBG.swapSeen = (DBG.swapSeen || 0) + 1; log('engine called glfwSwapInterval(' + args[0].toInt32() + ')'); }
 } });
+
+// Fast-forward does not need pictures: skip the render script (all draw calls) and the buffer flip while S.ff.
+// Symbols come from the PDB that ships next to the game exe (resolved in-process by name).
+function symAddr(name) {
+    try { const a = DebugSymbol.findFunctionsMatching(name); return a.length === 1 ? a[0] : null; } catch (e) { return null; }
+}
+if (CFG.skipRender) {
+    try {
+        const rs = symAddr('dmRender::UpdateRenderScriptInstance'), fl = symAddr('dmGraphics::Flip');
+        if (rs) {
+            const rsOrig = new NativeFunction(rs, 'int', ['pointer', 'pointer', 'pointer', 'pointer'], PROPAGATE);
+            Interceptor.replace(rs, new NativeCallback(function (a, b, c, d) {
+                if (S.ff) return 1;          // RENDER_SCRIPT_RESULT_OK
+                return rsOrig(a, b, c, d);
+            }, 'int', ['pointer', 'pointer', 'pointer', 'pointer']));
+        }
+        if (fl) {
+            const flOrig = new NativeFunction(fl, 'void', ['pointer'], PROPAGATE);
+            Interceptor.replace(fl, new NativeCallback(function (ctx) {
+                if (S.ff) return;
+                flOrig(ctx);
+            }, 'void', ['pointer']));
+        }
+        log('skipRender hooks: renderScript=' + (rs ? 'ok' : 'NOT FOUND') + ' flip=' + (fl ? 'ok' : 'NOT FOUND'));
+    } catch (e) { log('skipRender hooks FAILED: ' + e); }
+}
 
 // While fast-forwarding, skip main-thread sleeps (the engine's own frame limiter, if it sleeps).
 ['Sleep', 'SleepEx'].forEach(function (n) {
