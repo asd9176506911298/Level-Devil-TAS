@@ -87,11 +87,13 @@ Hotkeys only work while the **game window is focused**.
 | **B** | Pause / resume |
 | **H** | Advance exactly one frame (hold to repeat) |
 | **G** | Run while held (when paused) |
-| **Y** | Rewind 1 frame |
-| **U** | Rewind 20 frames |
+| **Y** | Rewind 1 frame (press again while rewinding to go further back) |
+| **U** | Rewind 20 frames (same) |
 | **O** | Save the current recording to `LDTAS_last.tas` (and a timestamped copy) |
 | **L** | Load `LDTAS_last.tas` and replay it |
 | **I** | Load `LDTAS_last.tas` and replay it instantly, then pause on the last frame |
+| **J** | Play the chain listed in `LDTAS_chain.txt` (see below) |
+| **K** | Same, instantly |
  
 The window title shows the state, e.g. `Level Devil [TAS REC PAUSED] frame 40/60`.
  
@@ -118,6 +120,8 @@ Edit the `CFG` block at the top of `LevelDevilTAS.js`:
 | `pauseAfterRestart` | `true` | Wait paused at frame 0 after F9 / F. `false` = start running immediately |
 | `fixedDt` | `true` | Force every logic frame to `dt = 1/60` |
 | `resetTimers` | `true` | Reset the in-game timers to 0 at every restart / rewind. `false` keeps the speedrun total |
+| `fixAccum` | `true` | Pin the engine's frame accumulator so every logic frame behaves the same |
+| `chainSettleFrames`, `chainTimeoutFrames` | `10`, `900` | Chain: frames to wait after the next level appears / give up after this many |
 | `clockSkew` | `true` | Needed for fast rewind. `false` = rewind and instant replay run at normal speed |
 | `skipRender` | `true` | Rewind / instant replay do not draw or present frames (about 2x faster again). `false` if you see any display problem |
 | `stepRepeatDelay`, `stepRepeatEvery` | `20`, `3` | How the H key repeats while held |
@@ -138,6 +142,8 @@ frames 547
 40 0000000000000000000000000000000000000000000000000000000000000100
 ...
 ```
+ 
+Several of these blocks after an `LDTAS 2` / `segments N` header form a chain file.
  
 Each line is `frame_index` and the 32-byte keyboard state (hex) the engine reads from that frame on.
  
@@ -188,6 +194,24 @@ The script hooks the game engine at a few points, found by byte signatures so th
 | Rewind runs at normal speed | `clockSkew` is `false` or its hook failed (look for `clock skew hook FAILED`) |
 | Screen glitches or the game crashes during rewind | Set `skipRender` to `false` and report the console output |
 | `skipRender hooks: ... NOT FOUND` | The game's `dmengine.pdb` is missing from the game folder; rewind still works, only slower |
+ 
+## Full-game chain (per-level TAS -> full run)
+ 
+Record each level separately, then play them back to back.
+ 
+1. For each level: enter it, press `F9`/`F`, play it, press `B` at the end, press `O`, then rename `LDTAS_last.tas` (e.g. `L1.tas`, `L2.tas`, `L3.tas`).
+2. Put the files next to the game and create `LDTAS_chain.txt`, one file name per line (`#` = comment):
+   ```
+   L1.tas
+   L2.tas
+   L3.tas
+   ```
+3. Turn the TAS on (`F9`), enter the **first level yourself**, then press **J** (normal speed) or **K** (instant). After each segment the tool waits for the next level to load, restarts it and plays the next file.
+4. `B` cancels a running chain. The in-game timer is zeroed only at the start of the first segment, so it keeps counting across levels. After a chain, `Y`/`U` rewind only affects the last segment.
+ 
+A combined `LDTAS_full.tas` (format `LDTAS 2`, several `LDTAS 1` blocks one after another) is written automatically; `L` / `I` can play it directly.
+ 
+If it stops at `waiting for the next level` or prints `did not appear`, the next level was not detected: report the console output.
  
 ## Credits
  

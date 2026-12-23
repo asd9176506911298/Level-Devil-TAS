@@ -265,6 +265,7 @@ console.log("[+] Debug patch installed");
 //   F restart level + new recording   B pause/unpause   H frame step (hold to repeat)
 //   G run while held                  Y rewind 1        U rewind 20
 //   O save to LDTAS_last.tas          L replay last     I instant replay (fast-forward, then pause)
+//   J play LDTAS_chain.txt (one saved level run after another)   K the same, instantly
 (function () {
 'use strict';
 
@@ -274,6 +275,9 @@ const CFG = {
     pauseAfterRestart: true,    // F9 / F restart the level and wait paused at frame 0; B resumes, H steps one frame
     fixedDt: true,              // force every logic frame to use dt = 1/60 (the in-game timers accumulate dt)
     resetTimers: true,          // set the in-game speedrun/level timers to 0 at every restart / rewind
+    chainSettleFrames: 10,      // chain playback: frames to wait after the next level appears before restarting it
+    chainTimeoutFrames: 900,    // chain playback: give up if the next level does not appear within this many frames
+    fixAccum: true,             // force exactly one fixed_update (physics/player movement) step per logic frame
     skipRender: true,           // fast-forward (rewind / instant replay) does not draw or present frames: much faster
     profile: true,              // after a rewind/fast-forward, print where the time went (logic vs. the rest)
     probe: false,               // true = print which wait APIs the main thread calls during fast-forward (diagnostics)
@@ -283,7 +287,7 @@ const CFG = {
     showTitle: true,
     baseTitle: 'Level Devil',
     vk: { toggle: 0x78, pause: 0x42, step: 0x48, hold: 0x47, back1: 0x59, back20: 0x55,
-          restart: 0x46, save: 0x4F, load: 0x4C, loadInstant: 0x49 }
+          restart: 0x46, save: 0x4F, load: 0x4C, loadInstant: 0x49, chain: 0x4A, chainInstant: 0x4B }
 };
 
 // Signatures come from ida_recon.py output (Level Devil 1.5.0). rva is only a fast path.
@@ -307,6 +311,8 @@ function toHex(buf) {
     for (let i = 0; i < u.length; i++) s += HEXT[u[i]];
     return s;
 }
+var lastHex = null, lastBuf = null;
+function packetFor(h) { if (h === lastHex) return lastBuf; lastHex = h; lastBuf = fromHex(h); return lastBuf; }
 function fromHex(h) {
     const u = new Uint8Array(h.length / 2);
     for (let i = 0; i < u.length; i++) u[i] = parseInt(h.substr(i * 2, 2), 16);
@@ -319,6 +325,7 @@ const S = {
     on: false, paused: false, mode: 'rec',        // mode: 'rec' | 'play'
     frame: 0, log: [], playIdx: 0, playStopAt: -1,
     ff: false, restartPending: false, stepReq: 0,
+    chain: false, segs: null, segIdx: 0, waitFrames: 0, readySince: -1, nextLevelId: '',
     held: null, live: null, seed: CFG.seed
 };
 let D = { run: true, packet: null, restart: false, count: false, executed: false };
@@ -363,6 +370,24 @@ function runLua(src) {
     if (p !== 0) { log('lua_pcall failed: ' + p); popLua(); return false; }
     return true;
 }
+var luaToLString = null;
+// Runs `src` (a function body ending in `return <value>`) and gives back tostring(value), or null on failure.
+function evalLua(src) {
+    if (!L) return null;
+    const wrapped = 'local ok, r = pcall(function()\n' + src + '\nend)\nreturn ok and tostring(r) or ("ERR " .. tostring(r))';
+    if (luaLoadString(L, Memory.allocUtf8String(wrapped)) !== 0) { popLua(); return null; }
+    if (luaPcall(L, 0, 1, 0) !== 0) { popLua(); return null; }
+    let out = null;
+    try {
+        if (!luaToLString) {
+            const a = DebugSymbol.findFunctionsMatching('dm_lua_tolstring');
+            if (a.length === 1) luaToLString = new NativeFunction(a[0], 'pointer', ['pointer', 'int', 'pointer'], PROPAGATE);
+        }
+        if (luaToLString) { const q = luaToLString(L, -1, ptr(0)); if (!q.isNull()) out = q.readUtf8String(); }
+    } catch (e) { out = null; }
+    popLua();
+    return out;
+}
 function popLua() {
     try {
         if (!luaSetTop) {
@@ -381,13 +406,36 @@ const RESET_TIMERS_LUA = "\npcall(function()\n" +
     "    end\n" +
     "  end\n" +
     "end)";
-function doRestart() {
-    runLua('math.randomseed(' + (S.seed | 0) + ")\nrequire('_modules.levelmanager').RESET_LEVEL()" + (CFG.resetTimers ? RESET_TIMERS_LUA : ''));
+function doRestart(keepTimers) {
+    runLua('math.randomseed(' + (S.seed | 0) + ")\nrequire('_modules.levelmanager').RESET_LEVEL()" + (CFG.resetTimers && !keepTimers ? RESET_TIMERS_LUA : ''));
 }
+// Chain playback: the hero entry created when a level initialises is the "this level is new" marker.
+const LEVEL_PROBE_LUA = "local gm = require('_modules.gamemanager')\nlocal lm = require('_modules.levelmanager')\n" +
+    "local h = lm.heroes and lm.heroes[1]\n" +
+    "if h and (h.object or h.script) and not rawget(h, '_tas_seen') then\n" +
+    "  h._tas_seen = true\n" +
+    "  local c = gm.currentlevel\n" +
+    "  return 'new ' .. tostring(c.chapter) .. '-' .. tostring(c.portal) .. '-' .. tostring(c.level)\n" +
+    "end\nreturn 'no'";
+const MARK_SEEN_LUA = "local lm = require('_modules.levelmanager')\nlocal h = lm.heroes and lm.heroes[1]\nif h then h._tas_seen = true end";
 
 // Engine UpdateContext (params->m_UpdateContext): the dt float is not at offset 0 (offset 0 reads 1.0 = time scale),
 // so find the first float in the first 32 bytes that looks like a frame time, then force it to 1/60 every logic frame.
 const DT = { reads: 0, fixed: 0, warned: false, idx: -1 };
+// The player moves in fixed_update, which the engine runs 0..N times per update depending on an accumulated-time
+// value (the float after dt in UpdateContext). Real frame jitter (and fast-forward) changes that count, so a replay
+// could drift ahead of the recording. We pin the accumulator so every logic frame runs the same number of steps.
+var FX = { calls: 0, inProxy: false, hist: { live: {}, ff: {} } };
+function fxTally() { const h = S.ff ? FX.hist.ff : FX.hist.live; h[FX.calls] = (h[FX.calls] || 0) + 1; }
+function fxHist(k) { return JSON.stringify(FX.hist[k]); }
+function fixAccum(params) {
+    if (!CFG.fixAccum || DT.idx < 0) return;
+    try {
+        const q = params.add(8).readPointer().add((DT.idx + 1) * 4);
+        const a = q.readFloat();
+        if (a >= 0 && a < 0.05) q.writeFloat(0.0001);
+    } catch (e) { /* ignore */ }
+}
 function fixDt(params) {
     try {
         const uc = params.add(8).readPointer();
@@ -462,21 +510,24 @@ function sample() {
 
 /* ---------------- state machine ---------------- */
 function startRecording() {
-    S.mode = 'rec'; S.log = []; S.playIdx = 0; S.playStopAt = -1; S.ff = false;
+    S.mode = 'rec'; S.log = []; S.playIdx = 0; S.playStopAt = -1; S.ff = false; S.chain = false;
     S.restartPending = true; S.paused = CFG.pauseAfterRestart; S.stepReq = 0; S.seed = CFG.seed;
 }
 let ffT0 = 0;
-const PROF = { proxyMs: 0, sym: false };
+var PROF = { proxyMs: 0, hidMs: 0, qpc: 0, sym: false };
 function profileReport(frames, totalMs) {
     if (!CFG.profile) return;
     log('profile: ' + frames + ' frames, total ' + totalMs + ' ms (' + (totalMs / Math.max(1, frames)).toFixed(2) + ' ms/frame); ' +
         'level logic (CompCollectionProxyUpdate) ' + PROF.proxyMs + ' ms = ' + (PROF.proxyMs / Math.max(1, frames)).toFixed(2) +
-        ' ms/frame; everything else ' + (totalMs - PROF.proxyMs) + ' ms');
-    PROF.proxyMs = 0;
+        ' ms/frame; our frame hook ' + PROF.hidMs + ' ms; QueryPerformanceCounter calls/frame ' + (PROF.qpc / Math.max(1, frames)).toFixed(1) +
+        '; everything else ' + (totalMs - PROF.proxyMs) + ' ms');
+    log('fixed_update calls per logic frame (count: frames): live ' + fxHist('live') + ' | fast-forward ' + fxHist('ff'));
+    FX.hist.ff = {};
+    PROF.proxyMs = 0; PROF.hidMs = 0; PROF.qpc = 0;
     if (PROF.sym) return;
     PROF.sym = true;
     try {   // are PDB symbols usable in-process? which render/flip functions exist?
-        ['*dmGameObject*Render*', '*dmEngine*StepFrame*', '*dmSound*Update*', '*dmGui*Render*'].forEach(function (pat) {
+        [].forEach(function (pat) {
             const a = DebugSymbol.findFunctionsMatching(pat).slice(0, 6);
             log('symbols ' + pat + ': ' + (a.length ? a.map(function (x) { return DebugSymbol.fromAddress(x).name + ' +0x' + x.sub(mod.base).toString(16); }).join(' | ') : '(none)'));
         });
@@ -499,8 +550,45 @@ function finishPlay() {
     // the recorded "future" is kept; it is only overwritten once a new frame is recorded
     if (S.ff && ffT0) { const ms = Date.now() - ffT0; log('fast-forward: ' + S.playIdx + ' frames in ' + ms + ' ms'); profileReport(S.playIdx, ms); probeReport(); }
     ffT0 = 0;
-    S.mode = 'rec'; S.paused = true; S.ff = false; S.playStopAt = -1; S.frame = S.playIdx;
+    S.mode = 'rec'; S.paused = true; S.ff = false; S.playStopAt = -1; S.frame = S.playIdx; S.chain = false;
     setSwap(1);
+}
+// A replay reached its end: in a chain, wait for the next level; otherwise stop.
+function endPlay() {
+    if (S.chain && S.segIdx + 1 < S.segs.length) {
+        S.mode = 'wait'; S.waitFrames = 0; S.readySince = -1;
+        log('chain: segment ' + (S.segIdx + 1) + '/' + S.segs.length + ' finished, waiting for the next level');
+        return;
+    }
+    finishPlay();
+}
+function waitTick() {
+    S.waitFrames++;
+    if (S.readySince < 0) {
+        if ((S.waitFrames & 1) === 0) {
+            const r = evalLua(LEVEL_PROBE_LUA);
+            if (r && r.indexOf('new') === 0) { S.readySince = S.waitFrames; S.nextLevelId = r.substring(4); }
+        }
+    } else if (S.waitFrames - S.readySince >= CFG.chainSettleFrames) {
+        S.segIdx++;
+        S.log = S.segs[S.segIdx].log; S.seed = S.segs[S.segIdx].seed;
+        S.mode = 'play'; S.playIdx = 0; S.playStopAt = -1; S.restartPending = true;
+        log('chain: segment ' + (S.segIdx + 1) + '/' + S.segs.length + ' starts (level ' + S.nextLevelId + ', ' + S.log.length + ' frames)');
+        return;
+    }
+    if (S.waitFrames > CFG.chainTimeoutFrames) {
+        log('chain: the next level did not appear within ' + CFG.chainTimeoutFrames + ' frames - stopped');
+        S.playIdx = S.log.length; finishPlay();
+    }
+}
+function startChain(instant, segs) {
+    S.segs = segs; S.segIdx = 0; S.chain = true;
+    S.log = segs[0].log; S.seed = segs[0].seed;
+    S.mode = 'play'; S.playIdx = 0; S.playStopAt = -1; S.ff = !!instant;
+    S.restartPending = true; S.paused = false; S.stepReq = 0;
+    runLua(MARK_SEEN_LUA);            // the level we are standing in is not "new"
+    if (instant) { ffT0 = Date.now(); setSwap(0); }
+    log('chain: ' + segs.length + ' segments (frames: ' + segs.map(function (x) { return x.log.length; }).join(', ') + ')');
 }
 function playEnded() {
     return S.mode === 'play' && (S.playIdx >= S.log.length || (S.playStopAt >= 0 && S.playIdx >= S.playStopAt));
@@ -508,7 +596,7 @@ function playEnded() {
 function toggle() {
     S.on = !S.on;
     if (S.on) { startRecording(); log('TAS ON (recording from the restart)'); }
-    else { S.ff = false; setSwap(1); setTitle(CFG.baseTitle); lastTitle = null; log('TAS OFF'); }
+    else { S.ff = false; S.chain = false; setSwap(1); setTitle(CFG.baseTitle); lastTitle = null; log('TAS OFF'); }
 }
 
 let mainTid = -1;
@@ -518,28 +606,30 @@ function frameBegin(inner) {
     D = { run: true, packet: null, restart: false, count: false, executed: false };
     frameNo++;
     S.live = null;
-    const k = inner ? null : sample();
+    const k = (inner || (S.ff && (frameNo & 3) !== 0)) ? null : sample();
     if (CFG.debug && !inner && (frameNo % 120) === 0)
-        log('alive: step=' + DBG.step + ' kbPacket=' + DBG.kb + ' proxyUpdate=' + DBG.proxy + ' user32=' + DBG.user32 + ' focused=' + DBG.focus + ' F9raw=0x' + (DBG.vkRaw & 0xffff).toString(16) + ' on=' + S.on);
+        log('alive: step=' + DBG.step + ' kbPacket=' + DBG.kb + ' proxyUpdate=' + DBG.proxy + ' user32=' + DBG.user32 + ' focused=' + DBG.focus + ' F9raw=0x' + (DBG.vkRaw & 0xffff).toString(16) + ' on=' + S.on + (S.on ? ' fixedUpdateCalls/frame=' + fxHist('live') : ''));
     if (k && k.toggle.pressed) toggle();
     if (!S.on) return;
     if (k) handleKeys(k);
 
     if (S.restartPending) {
         S.restartPending = false;
-        doRestart();
+        doRestart(S.chain && S.segIdx > 0);
         D.restart = true; D.packet = ZERO;
         S.frame = 0; S.playIdx = 0; S.held = ZERO;
         return;
     }
-    if (playEnded()) finishPlay();
+    if (S.mode === 'wait') { waitTick(); D.packet = ZERO; return; }
+    if (playEnded()) endPlay();
+    if (S.mode === 'wait') { D.packet = ZERO; return; }
 
     const holding = !!(k && k.hold.down);
     const paused = S.paused && !holding;
     if (paused && S.stepReq <= 0) { D.run = false; D.packet = S.held || ZERO; return; }
     if (paused) S.stepReq--;
     D.count = true;
-    D.packet = (S.mode === 'play') ? fromHex(S.log[S.playIdx]) : null;
+    D.packet = (S.mode === 'play') ? packetFor(S.log[S.playIdx]) : null;
 }
 
 function onExecuted() {
@@ -548,7 +638,7 @@ function onExecuted() {
     if (D.restart || !D.count) return;
     if (S.mode === 'play') {
         S.held = D.packet; S.playIdx++; S.frame = S.playIdx;
-        if (playEnded()) finishPlay();
+        if (playEnded()) endPlay();
     } else {
         const pk = S.live || S.held || ZERO;
         S.log.length = S.frame;            // drop any rewound-over future
@@ -557,7 +647,22 @@ function onExecuted() {
 }
 
 function handleKeys(k) {
-    if (S.ff) { if (k.pause.pressed) { S.playStopAt = S.playIdx; finishPlay(); log('fast-forward cancelled'); } return; }
+    if (S.chain) {                      // while a chain plays only "cancel" is available
+        if (k.pause.pressed) { S.playIdx = Math.min(S.playIdx, S.log.length); S.mode = 'play'; finishPlay(); log('chain cancelled'); }
+        return;
+    }
+    if (S.ff) {
+        if (k.pause.pressed) { S.playStopAt = S.playIdx; finishPlay(); log('fast-forward cancelled'); return; }
+        if (k.back1.pressed || k.back20.pressed) {
+            // pressing Y/U again while rewinding moves the target further back instead of being ignored
+            const cur = S.playStopAt >= 0 ? S.playStopAt : S.log.length;
+            const t = Math.max(0, cur - (k.back1.pressed ? 1 : 20));
+            S.playStopAt = t;
+            if (S.playIdx > t) S.restartPending = true;     // already past the new target: start the fast replay over
+            log('rewind target -> frame ' + t);
+        }
+        return;
+    }
     if (k.restart.pressed) { startRecording(); return; }
     if (k.pause.pressed) { S.paused = !S.paused; S.stepReq = 0; }
     if (k.step.down) {
@@ -568,18 +673,20 @@ function handleKeys(k) {
     if (k.back1.pressed) rewind(1);
     else if (k.back20.pressed) rewind(20);
     if (k.save.pressed) saveTas();
-    if (k.load.pressed && loadTas()) startPlayback(false);
-    if (k.loadInstant.pressed && loadTas()) startPlayback(true);
+    if (k.load.pressed) playFile(false);
+    if (k.loadInstant.pressed) playFile(true);
+    if (k.chain.pressed) playChain(false);
+    if (k.chainInstant.pressed) playChain(true);
 }
 
 /* ---------------- save / load ---------------- */
-function exportText() {
+function exportText() { return exportSeg(S.seed, S.log, (S.mode === 'rec') ? Math.min(S.frame, S.log.length) : S.log.length); }
+function exportSeg(seed, logArr, n) {
     // While recording, a rewind discards the "future": only the frames up to the current position are saved.
     // While replaying a file (L), the whole log is saved.
-    const n = (S.mode === 'rec') ? Math.min(S.frame, S.log.length) : S.log.length;
-    const lines = ['LDTAS 1', 'seed ' + S.seed, 'frames ' + n];
+    const lines = ['LDTAS 1', 'seed ' + seed, 'frames ' + n];
     let prev = ZERO_HEX;
-    for (let i = 0; i < n; i++) if (S.log[i] !== prev) { lines.push(i + ' ' + S.log[i]); prev = S.log[i]; }
+    for (let i = 0; i < n; i++) if (logArr[i] !== prev) { lines.push(i + ' ' + logArr[i]); prev = logArr[i]; }
     return lines.join('\n') + '\n';
 }
 function importText(text) {
@@ -610,6 +717,44 @@ function saveTas() {
         log('saved ' + t.split('\n')[2].split(' ')[1] + ' frames -> LDTAS_last.tas');
     } catch (e) { log('save failed: ' + e); }
 }
+// A file holds one segment ("LDTAS 1") or several ("LDTAS 2": a header and the segments one after another).
+function importAny(text) {
+    const lines = text.split(/\r?\n/);
+    if (lines[0] !== 'LDTAS 2') return [importText(text)];
+    const blocks = []; let cur = null;
+    for (let i = 2; i < lines.length; i++) {
+        if (lines[i] === 'LDTAS 1') { cur = []; blocks.push(cur); }
+        if (cur) cur.push(lines[i]);
+    }
+    return blocks.map(function (b) { return importText(b.join('\n')); });
+}
+function exportFull(segs) {
+    return 'LDTAS 2\nsegments ' + segs.length + '\n' + segs.map(function (g) { return exportSeg(g.seed, g.log, g.log.length); }).join('');
+}
+function playFile(instant) {
+    try {
+        const segs = importAny(File.readAllText(GAME_DIR + '\\LDTAS_last.tas'));
+        if (segs.length > 1) { startChain(instant, segs); return; }
+        S.log = segs[0].log; S.seed = segs[0].seed;
+        log('loaded ' + S.log.length + ' frames (seed ' + S.seed + ')');
+        startPlayback(instant);
+    } catch (e) { log('load failed: ' + e); }
+}
+function playChain(instant) {
+    try {
+        const list = File.readAllText(GAME_DIR + '\\LDTAS_chain.txt').split(/\r?\n/)
+            .map(function (x) { return x.trim(); }).filter(function (x) { return x.length && x[0] !== '#'; });
+        if (!list.length) { log('LDTAS_chain.txt is empty (one saved .tas file name per line)'); return; }
+        let segs = [];
+        list.forEach(function (name) {
+            const part = importAny(File.readAllText(GAME_DIR + '\\' + name));
+            log('chain: ' + name + ' = ' + part.map(function (g) { return g.log.length; }).join('+') + ' frames');
+            segs = segs.concat(part);
+        });
+        try { File.writeAllText(GAME_DIR + '\\LDTAS_full.tas', exportFull(segs)); log('chain: combined file written to LDTAS_full.tas'); } catch (e) { log('could not write LDTAS_full.tas: ' + e); }
+        startChain(instant, segs);
+    } catch (e) { log('chain failed: ' + e + ' (create LDTAS_chain.txt next to the game, one .tas file name per line)'); }
+}
 function loadTas() {
     try {
         const r = importText(File.readAllText(GAME_DIR + '\\LDTAS_last.tas'));
@@ -626,8 +771,8 @@ function setTitle(text) {
     try { u.title(hwnd, Memory.allocUtf16String(text)); } catch (e) { /* ignore */ }
 }
 function updateTitle() {
-    if (!CFG.showTitle || !S.on || (frameNo % 4) !== 0) return;
-    const t = CFG.baseTitle + ' [TAS ' + (S.mode === 'play' ? 'PLAY' : 'REC') + (S.paused ? ' PAUSED' : '') +
+    if (!CFG.showTitle || !S.on || (frameNo % (S.ff ? 240 : 4)) !== 0) return;
+    const t = CFG.baseTitle + ' [TAS ' + (S.chain ? 'CHAIN ' + (S.segIdx + 1) + '/' + S.segs.length + (S.mode === 'wait' ? ' WAIT' : '') : (S.mode === 'play' ? 'PLAY' : 'REC')) + (S.paused ? ' PAUSED' : '') +
               (S.ff ? ' FF' : '') + '] frame ' + S.frame + '/' + S.log.length;
     if (t !== lastTitle) { lastTitle = t; setTitle(t); }
 }
@@ -653,8 +798,10 @@ Interceptor.attach(A.hidUpdate, {
     onEnter: function () {
         if (!DBG.step) log('first dmHID::Update call (frame hook works)');
         DBG.step++;
+        const th = S.ff ? Date.now() : 0;
         frameBegin(false);
         updateTitle();
+        if (th) PROF.hidMs += Date.now() - th;
     }
 });
 
@@ -675,9 +822,12 @@ Interceptor.replace(A.proxyUpdate, new NativeCallback(function (params, result) 
     if (!DBG.proxy) log('first CompCollectionProxyUpdate call');
     DBG.proxy++;
     if (S.on && !D.run) return 0;
-    if (S.on && D.run && CFG.fixedDt) fixDt(params);
+    if (S.on && D.run && CFG.fixedDt) { fixDt(params); fixAccum(params); }
     const t0 = S.ff ? Date.now() : 0;
+    FX.calls = 0; FX.inProxy = true;
     const r = proxyOrig(params, result);
+    FX.inProxy = false;
+    if (S.on && D.run) fxTally();
     if (t0) PROF.proxyMs += Date.now() - t0;
     if (S.on && D.run) onExecuted();
     return r;
@@ -694,6 +844,14 @@ Interceptor.attach(A.swap, { onEnter: function (args) {
 function symAddr(name) {
     try { const a = DebugSymbol.findFunctionsMatching(name); return a.length === 1 ? a[0] : null; } catch (e) { return null; }
 }
+try {
+    const fxs = DebugSymbol.findFunctionsMatching('*CompScriptFixedUpdate*');
+    let fx = null;
+    for (let i = 0; i < fxs.length; i++) if (fxs[i].sub(mod.base).toInt32() === 0x7F460) fx = fxs[i];
+    if (!fx && fxs.length) fx = fxs[0];
+    if (fx) Interceptor.attach(fx, { onEnter: function () { if (FX.inProxy) FX.calls++; } });
+    log('fixed-update counter: ' + (fx ? 'ok' : 'NOT FOUND') + ' (' + fxs.length + ' match)');
+} catch (e) { log('fixed-update counter FAILED: ' + e); }
 if (CFG.skipRender) {
     try {
         const rs = symAddr('dmRender::UpdateRenderScriptInstance'), fl = symAddr('dmGraphics::Flip');
@@ -739,7 +897,7 @@ try {
     skewMem = true;
     // Plain JS attach (the same kind of hook the probe used safely). Does nothing until the first fast-forward.
     Interceptor.attach(qpc, {
-        onEnter: function (args) { if (clockSkew !== 0) this.p = args[0]; },
+        onEnter: function (args) { if (S.ff) PROF.qpc++; if (clockSkew !== 0) this.p = args[0]; },
         onLeave: function (ret) {
             const p = this.p;
             if (!p || p.isNull() || ret.toInt32() === 0) return;
